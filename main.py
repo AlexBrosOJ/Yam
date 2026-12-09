@@ -42,7 +42,15 @@ async def http_error_handler(request, error):
 SERVER_TIMEZONE = pytz.timezone('Europe/Moscow')
 # These are retention HOURS, not a scheduler interval. Keep records as long as audio.
 CLEANUP_INTERVAL_HOURS = int(os.getenv("RECORD_RETENTION_HOURS", "120"))
-THRESHOLD = float(os.getenv("COUGH_THRESHOLD", "0.50"))
+MODEL_VARIANT = os.getenv("COUGH_MODEL", "baseline").strip().lower()
+MODEL_SETTINGS = {
+    "baseline": ("cough_detection_final_optimized.keras", "COUGH_THRESHOLD", "0.50"),
+    "lowfa": ("coughscan_lowfa.keras", "COUGH_LOWFA_THRESHOLD", "0.6607764959335327"),
+}
+if MODEL_VARIANT not in MODEL_SETTINGS:
+    raise ValueError("COUGH_MODEL must be baseline or lowfa")
+MODEL_FILE, THRESHOLD_ENV, DEFAULT_THRESHOLD = MODEL_SETTINGS[MODEL_VARIANT]
+THRESHOLD = float(os.getenv(THRESHOLD_ENV, DEFAULT_THRESHOLD))
 ENABLE_LEGACY_ENHANCEMENT = os.getenv("ENABLE_LEGACY_ENHANCEMENT", "false").lower() == "true"
 MIN_RMS = float(os.getenv("MIN_RMS", "0"))
 MIN_PEAK = float(os.getenv("MIN_PEAK", "0"))
@@ -205,11 +213,9 @@ def load_models():
     global OUR_MODEL, YAMNET_MODEL, SCALER
     
     try:
-        OUR_MODEL = tf.keras.models.load_model(
-            'cough_detection_final_optimized.keras',
-            compile=False
-        )
-        logger.info("Новая оптимизированная модель загружена (2079 фич)")
+        OUR_MODEL = tf.keras.models.load_model(MODEL_FILE, compile=False)
+        logger.info("Classifier loaded: model=%s file=%s threshold=%.8f",
+                    MODEL_VARIANT, MODEL_FILE, THRESHOLD)
         
         YAMNET_MODEL = hub.load('https://tfhub.dev/google/yamnet/1')
         logger.info("YAMNet загружен")
@@ -396,6 +402,7 @@ def analyze_audio(audio_bytes: bytes, filename: str) -> dict:
         "cough_count": 1 if detected else 0,
         "enhancement_applied": bool(ENABLE_LEGACY_ENHANCEMENT and not skipped),
         "probability_reduction": float(max(0.0, original_prob-final_prob)),
+        "model_variant": MODEL_VARIANT,
         "threshold": THRESHOLD, "rms": rms, "peak": peak,
         "clipping_fraction": clipping_fraction, "skipped_by_gate": bool(skipped),
         "legacy_enhancement_enabled": ENABLE_LEGACY_ENHANCEMENT
@@ -1004,6 +1011,7 @@ async def health_check():
     return JSONResponse({
         "status": "healthy" if model_loaded and db_status == "healthy" else "degraded",
         "model_loaded": model_loaded,
+        "model_variant": MODEL_VARIANT,
         "scaler_loaded": SCALER is not None,
         "database": db_status,
         "audio_storage": "healthy" if audio_storage_ok else "unhealthy",
