@@ -42,16 +42,10 @@ async def http_error_handler(request, error):
 SERVER_TIMEZONE = pytz.timezone('Europe/Moscow')
 # These are retention HOURS, not a scheduler interval. Keep records as long as audio.
 CLEANUP_INTERVAL_HOURS = int(os.getenv("RECORD_RETENTION_HOURS", "120"))
-MODEL_VARIANT = os.getenv("COUGH_MODEL", "baseline").strip().lower()
-MODEL_SETTINGS = {
-    "baseline": ("cough_detection_final_optimized.keras", "COUGH_THRESHOLD", "0.50"),
-    "lowfa": ("coughscan_lowfa.keras", "COUGH_LOWFA_THRESHOLD", "0.6607764959335327"),
-}
-if MODEL_VARIANT not in MODEL_SETTINGS:
-    raise ValueError("COUGH_MODEL must be baseline or lowfa")
-MODEL_FILE, THRESHOLD_ENV, DEFAULT_THRESHOLD = MODEL_SETTINGS[MODEL_VARIANT]
-THRESHOLD = float(os.getenv(THRESHOLD_ENV, DEFAULT_THRESHOLD))
-ENABLE_LEGACY_ENHANCEMENT = os.getenv("ENABLE_LEGACY_ENHANCEMENT", "false").lower() == "true"
+MODEL_VARIANT = "baseline"
+MODEL_FILE = "cough_detection_final_optimized.keras"
+THRESHOLD = float(os.getenv("COUGH_THRESHOLD", "0.70"))
+ENABLE_LEGACY_ENHANCEMENT = True
 MIN_RMS = float(os.getenv("MIN_RMS", "0"))
 MIN_PEAK = float(os.getenv("MIN_PEAK", "0"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
@@ -348,7 +342,7 @@ def fast_enhanced_check(waveform, sr, original_prob):
 # ---- Feature penalty ----
 
 def analyze_audio(audio_bytes: bytes, filename: str) -> dict:
-    """Same one-second/2079-feature model input; no heuristic penalties by default."""
+    """Analyze a one-second window with the baseline model and legacy heuristics."""
     if OUR_MODEL is None or SCALER is None or YAMNET_MODEL is None:
         raise HTTPException(503, "Models are not loaded")
     tmp_path = None
@@ -390,8 +384,7 @@ def analyze_audio(audio_bytes: bytes, filename: str) -> dict:
         original_prob = float(prediction[0, 0])
         if not np.isfinite(original_prob) or not 0 <= original_prob <= 1:
             raise RuntimeError("Model output is not a finite score in [0, 1]")
-        final_prob = (fast_enhanced_check(waveform, sr, original_prob)
-                      if ENABLE_LEGACY_ENHANCEMENT else original_prob)
+        final_prob = fast_enhanced_check(waveform, sr, original_prob)
     detected = bool(not skipped and final_prob > THRESHOLD)
     logger.info("analysis file=%s rms=%.6f peak=%.6f clipping=%.4f orig=%.4f final=%.4f threshold=%.3f skipped=%s cough=%s",
                 filename, rms, peak, clipping_fraction, original_prob, final_prob, THRESHOLD, skipped, detected)
