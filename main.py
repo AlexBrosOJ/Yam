@@ -42,10 +42,12 @@ async def http_error_handler(request, error):
 SERVER_TIMEZONE = pytz.timezone('Europe/Moscow')
 # These are retention HOURS, not a scheduler interval. Keep records as long as audio.
 CLEANUP_INTERVAL_HOURS = int(os.getenv("RECORD_RETENTION_HOURS", "120"))
-MODEL_VARIANT = "baseline"
-MODEL_FILE = "cough_detection_final_optimized.keras"
-THRESHOLD = float(os.getenv("COUGH_THRESHOLD", "0.70"))
+MODEL_VARIANT = "lowfa"
+MODEL_FILE = "coughscan_lowfa.keras"
+THRESHOLD = float(os.getenv("COUGH_LOWFA_THRESHOLD", "0.6607764959335327"))
 ENABLE_LEGACY_ENHANCEMENT = True
+PENALTY_STRENGTH = 0.25
+MAX_RELATIVE_PENALTY = 0.05
 MIN_RMS = float(os.getenv("MIN_RMS", "0"))
 MIN_PEAK = float(os.getenv("MIN_PEAK", "0"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
@@ -342,7 +344,7 @@ def fast_enhanced_check(waveform, sr, original_prob):
 # ---- Feature penalty ----
 
 def analyze_audio(audio_bytes: bytes, filename: str) -> dict:
-    """Analyze a one-second window with the baseline model and legacy heuristics."""
+    """Analyze a one-second window with LowFA and bounded legacy penalties."""
     if OUR_MODEL is None or SCALER is None or YAMNET_MODEL is None:
         raise HTTPException(503, "Models are not loaded")
     tmp_path = None
@@ -384,7 +386,9 @@ def analyze_audio(audio_bytes: bytes, filename: str) -> dict:
         original_prob = float(prediction[0, 0])
         if not np.isfinite(original_prob) or not 0 <= original_prob <= 1:
             raise RuntimeError("Model output is not a finite score in [0, 1]")
-        final_prob = fast_enhanced_check(waveform, sr, original_prob)
+        legacy_prob = fast_enhanced_check(waveform, sr, original_prob)
+        reduction = PENALTY_STRENGTH * max(0.0, original_prob - legacy_prob)
+        final_prob = original_prob - min(reduction, original_prob * MAX_RELATIVE_PENALTY)
     detected = bool(not skipped and final_prob > THRESHOLD)
     logger.info("analysis file=%s rms=%.6f peak=%.6f clipping=%.4f orig=%.4f final=%.4f threshold=%.3f skipped=%s cough=%s",
                 filename, rms, peak, clipping_fraction, original_prob, final_prob, THRESHOLD, skipped, detected)
@@ -1016,6 +1020,8 @@ async def health_check():
         "cleanup_interval_hours": CLEANUP_INTERVAL_HOURS,
         "threshold": THRESHOLD,
         "legacy_enhancement_enabled": ENABLE_LEGACY_ENHANCEMENT,
+        "penalty_strength": PENALTY_STRENGTH,
+        "max_relative_penalty": MAX_RELATIVE_PENALTY,
         "min_rms": MIN_RMS, "min_peak": MIN_PEAK,
         "server_version": "3.1",
         "timestamp": datetime.now().isoformat(),
