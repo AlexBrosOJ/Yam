@@ -26,6 +26,11 @@ import tempfile
 import pytz
 import joblib
 
+from lowfa_policy import (
+    DEFAULT_THRESHOLD, MAX_RELATIVE_PENALTY, PENALTY_STRENGTH, POLICY_VERSION,
+    relative_penalty, voice_scores,
+)
+
 # ---- Logging ----
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("cough_server")
@@ -44,10 +49,8 @@ SERVER_TIMEZONE = pytz.timezone('Europe/Moscow')
 CLEANUP_INTERVAL_HOURS = int(os.getenv("RECORD_RETENTION_HOURS", "120"))
 MODEL_VARIANT = "lowfa"
 MODEL_FILE = "coughscan_lowfa.keras"
-THRESHOLD = float(os.getenv("COUGH_LOWFA_THRESHOLD", "0.6607764959335327"))
+THRESHOLD = float(os.getenv("COUGH_LOWFA_THRESHOLD", str(DEFAULT_THRESHOLD)))
 ENABLE_LEGACY_ENHANCEMENT = True
-PENALTY_STRENGTH = 0.25
-MAX_RELATIVE_PENALTY = 0.05
 MIN_RMS = float(os.getenv("MIN_RMS", "0"))
 MIN_PEAK = float(os.getenv("MIN_PEAK", "0"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(5 * 1024 * 1024)))
@@ -229,7 +232,7 @@ def load_models():
 
 # ---- Feature Extraction ----
 def extract_features_new(waveform, sr, yamnet_model):
-    """Извлекает РОВНО 2079 фич как в обученной модели"""
+    """Return the unchanged 2079 features and two scores from the same YAMNet call."""
     try:
         if np.max(np.abs(waveform)) < 0.01:
             return None
@@ -238,7 +241,7 @@ def extract_features_new(waveform, sr, yamnet_model):
         waveform = waveform / (max_val + 1e-8)
         
         waveform_tf = tf.convert_to_tensor(waveform, dtype=tf.float32)
-        _, embeddings, _ = yamnet_model(waveform_tf)
+        scores, embeddings, _ = yamnet_model(waveform_tf)
         
         avg_pool = tf.reduce_mean(embeddings, axis=0).numpy()
         max_pool = tf.reduce_max(embeddings, axis=0).numpy()
@@ -274,77 +277,15 @@ def extract_features_new(waveform, sr, yamnet_model):
         if combined.shape != (2079,):
             raise ValueError(f"Expected 2079 features, got {combined.shape}")
 
-        return combined
+        return combined, voice_scores(scores)
         
     except Exception as e:
         logger.error(f"Ошибка извлечения фич: {e}")
         return None
     
 
-# ---- Feature penalty ----
-
-def fast_enhanced_check(waveform, sr, original_prob):
-    """Быстрая улучшенная проверка (умеренные штрафы)"""
-    
-    modified_prob = original_prob
-    
-    # 1. Проверка соотношения низких/средних частот
-    mfcc = librosa.feature.mfcc(y=waveform, sr=sr, n_mfcc=13, hop_length=512)
-    low_freq = np.mean(np.abs(mfcc[:4, :]))      # Низкие
-    mid_freq = np.mean(np.abs(mfcc[4:8, :]))     # Средние
-    low_to_mid = low_freq / (mid_freq + 1e-6)
-    
-    # Умеренные штрафы: макс -20%
-    if low_to_mid < 0.18:  # Слишком мало низких (ложное)
-        modified_prob *= 0.78  # -10% (было -35%)
-    elif low_to_mid > 0.27:  # Много низких (кашель)
-        modified_prob *= 1.25  # +10% (было +20%)
-    
-    # 2. Проверка резкости атаки
-    envelope = np.abs(waveform)
-    envelope_smooth = np.convolve(envelope, np.ones(1000)/1000, mode='same')
-    
-    from scipy.signal import find_peaks
-    peaks, properties = find_peaks(envelope_smooth, height=np.max(envelope_smooth)*0.3)
-    
-    if len(peaks) > 0:
-        peak_to_rms_ratio = envelope_smooth[peaks[0]] / (np.sqrt(np.mean(waveform**2)) + 1e-6)
-        
-        # Умеренные штрафы
-        if peak_to_rms_ratio < 7.1:  # Низкая пиковость (ложное)
-            modified_prob *= 0.82  # -10% (было -20%)
-        elif peak_to_rms_ratio > 7.3:  # Высокая пиковость (кашель)
-            modified_prob *= 1.25  # +10% (было +15%)
-    else:
-        # Нет пиков - легкий штраф
-        modified_prob *= 0.75  # -5% (было -30%)
-    
-    # 3. Проверка спектральной плоскости
-    spectral_flatness = np.mean(librosa.feature.spectral_flatness(y=waveform))
-    
-    # Умеренные штрафы
-    if spectral_flatness < 0.04:  # Слишком тонально (ложное)
-        modified_prob *= 0.82  # -5% (было -15%)
-    elif spectral_flatness > 0.05:  # Более шумно (кашель)
-        modified_prob *= 1.152  # +5% (было +10%)
-    
-    # 4. Количество пиков
-    zcr = librosa.feature.zero_crossing_rate(waveform, hop_length=256)[0]
-    zcr_peaks = len(find_peaks(zcr, height=np.mean(zcr)*1.5)[0])
-    
-    # Умеренные штрафы
-    if zcr_peaks < 35:  # Мало изменений (ложное)
-        modified_prob *= 0.9  # -5% (было -25%)
-    elif zcr_peaks > 45:  # Много изменений (кашель)
-        modified_prob *= 1.1  # +5% (было +15%)
-    
-    # Возвращаем float, а не numpy тип!
-    return float(np.clip(modified_prob, 0.0, 1.0))
-
-# ---- Feature penalty ----
-
 def analyze_audio(audio_bytes: bytes, filename: str) -> dict:
-    """Analyze a one-second window with LowFA and bounded legacy penalties."""
+    """Analyze a one-second window with LowFA and speech-aware penalties."""
     if OUR_MODEL is None or SCALER is None or YAMNET_MODEL is None:
         raise HTTPException(503, "Models are not loaded")
     tmp_path = None
@@ -367,16 +308,20 @@ def analyze_audio(audio_bytes: bytes, filename: str) -> dict:
     rms = float(np.sqrt(np.mean(waveform**2)))
     peak = float(np.max(np.abs(waveform)))
     clipping_fraction = float(np.mean(np.abs(waveform) >= 0.999))
-    skipped = peak == 0 or rms < MIN_RMS or peak < MIN_PEAK
+    skipped = rms == 0 or rms < MIN_RMS or peak < MIN_PEAK
     original_prob = 0.0
     final_prob = 0.0
+    speech = cough = penalty = 0.0
     if not skipped:
         waveform = waveform / (peak + 1e-8)
         waveform = np.pad(waveform, (0, max(0, 16000-len(waveform))))[:16000]
         with _MODEL_LOCK:
-            features = extract_features_new(waveform, sr, YAMNET_MODEL)
-            if features is None or features.shape != (2079,) or not np.isfinite(features).all():
+            extracted = extract_features_new(waveform, sr, YAMNET_MODEL)
+            if extracted is None:
                 raise RuntimeError("Feature extraction failed")
+            features, (speech, cough) = extracted
+            if features.shape != (2079,) or not np.isfinite(features).all():
+                raise RuntimeError("Invalid LowFA features")
             features_scaled = SCALER.transform(features.reshape(1, -1))
             if not np.isfinite(features_scaled).all():
                 raise RuntimeError("Scaler produced non-finite values")
@@ -386,12 +331,14 @@ def analyze_audio(audio_bytes: bytes, filename: str) -> dict:
         original_prob = float(prediction[0, 0])
         if not np.isfinite(original_prob) or not 0 <= original_prob <= 1:
             raise RuntimeError("Model output is not a finite score in [0, 1]")
-        legacy_prob = fast_enhanced_check(waveform, sr, original_prob)
-        reduction = PENALTY_STRENGTH * max(0.0, original_prob - legacy_prob)
-        final_prob = original_prob - min(reduction, original_prob * MAX_RELATIVE_PENALTY)
+        flatness = float(np.mean(librosa.feature.spectral_flatness(y=waveform)))
+        penalty = relative_penalty(speech=speech, cough=cough, crest=peak / rms, flatness=flatness)
+        final_prob = original_prob * (1.0 - penalty)
     detected = bool(not skipped and final_prob > THRESHOLD)
-    logger.info("analysis file=%s rms=%.6f peak=%.6f clipping=%.4f orig=%.4f final=%.4f threshold=%.3f skipped=%s cough=%s",
-                filename, rms, peak, clipping_fraction, original_prob, final_prob, THRESHOLD, skipped, detected)
+    logger.info("analysis file=%s rms=%.6f peak=%.6f clipping=%.4f orig=%.4f final=%.4f "
+                "speech=%.4f yamnet_cough=%.4f penalty=%.4f threshold=%.3f skipped=%s cough=%s",
+                filename, rms, peak, clipping_fraction, original_prob, final_prob,
+                speech, cough, penalty, THRESHOLD, skipped, detected)
     return {
         "probability": float(final_prob), "original_probability": float(original_prob),
         "cough_detected": detected, "confidence": float(final_prob),
@@ -399,6 +346,8 @@ def analyze_audio(audio_bytes: bytes, filename: str) -> dict:
         "cough_count": 1 if detected else 0,
         "enhancement_applied": bool(ENABLE_LEGACY_ENHANCEMENT and not skipped),
         "probability_reduction": float(max(0.0, original_prob-final_prob)),
+        "penalty_policy": POLICY_VERSION, "relative_penalty": penalty,
+        "yamnet_speech": speech, "yamnet_cough": cough,
         "model_variant": MODEL_VARIANT,
         "threshold": THRESHOLD, "rms": rms, "peak": peak,
         "clipping_fraction": clipping_fraction, "skipped_by_gate": bool(skipped),
@@ -1020,6 +969,7 @@ async def health_check():
         "cleanup_interval_hours": CLEANUP_INTERVAL_HOURS,
         "threshold": THRESHOLD,
         "legacy_enhancement_enabled": ENABLE_LEGACY_ENHANCEMENT,
+        "penalty_policy": POLICY_VERSION,
         "penalty_strength": PENALTY_STRENGTH,
         "max_relative_penalty": MAX_RELATIVE_PENALTY,
         "min_rms": MIN_RMS, "min_peak": MIN_PEAK,
