@@ -292,11 +292,10 @@ def fast_enhanced_check(waveform, sr, original_prob):
     mid_freq = np.mean(np.abs(mfcc[4:8, :]))     # Средние
     low_to_mid = low_freq / (mid_freq + 1e-6)
     
-    # Умеренные штрафы: макс -20%
     if low_to_mid < 0.18:  # Слишком мало низких (ложное)
-        modified_prob *= 0.78  # -10% (было -35%)
+        modified_prob *= 0.82  # -18%
     elif low_to_mid > 0.27:  # Много низких (кашель)
-        modified_prob *= 1.25  # +10% (было +20%)
+        modified_prob *= 1.25  # +25%
     
     # 2. Проверка резкости атаки
     envelope = np.abs(waveform)
@@ -310,21 +309,21 @@ def fast_enhanced_check(waveform, sr, original_prob):
         
         # Умеренные штрафы
         if peak_to_rms_ratio < 7.1:  # Низкая пиковость (ложное)
-            modified_prob *= 0.82  # -10% (было -20%)
+            modified_prob *= 0.86  # -14%
         elif peak_to_rms_ratio > 7.3:  # Высокая пиковость (кашель)
-            modified_prob *= 1.25  # +10% (было +15%)
+            modified_prob *= 1.25  # +25%
     else:
         # Нет пиков - легкий штраф
-        modified_prob *= 0.75  # -5% (было -30%)
+        modified_prob *= 0.79  # -21%
     
     # 3. Проверка спектральной плоскости
     spectral_flatness = np.mean(librosa.feature.spectral_flatness(y=waveform))
     
     # Умеренные штрафы
     if spectral_flatness < 0.04:  # Слишком тонально (ложное)
-        modified_prob *= 0.82  # -5% (было -15%)
+        modified_prob *= 0.86  # -14%
     elif spectral_flatness > 0.05:  # Более шумно (кашель)
-        modified_prob *= 1.152  # +5% (было +10%)
+        modified_prob *= 1.152  # +15.2%
     
     # 4. Количество пиков
     zcr = librosa.feature.zero_crossing_rate(waveform, hop_length=256)[0]
@@ -332,9 +331,9 @@ def fast_enhanced_check(waveform, sr, original_prob):
     
     # Умеренные штрафы
     if zcr_peaks < 35:  # Мало изменений (ложное)
-        modified_prob *= 0.9  # -5% (было -25%)
+        modified_prob *= 0.94  # -6%
     elif zcr_peaks > 45:  # Много изменений (кашель)
-        modified_prob *= 1.1  # +5% (было +15%)
+        modified_prob *= 1.1  # +10%
     
     # Возвращаем float, а не numpy тип!
     return float(np.clip(modified_prob, 0.0, 1.0))
