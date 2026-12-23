@@ -1,4 +1,5 @@
 import os
+from contributions import router as dataset_router
 import logging
 import sqlite3
 import json
@@ -31,6 +32,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(level
 logger = logging.getLogger("cough_server")
 
 app = FastAPI(title="Cough Detection Server", version="3.1")
+app.include_router(dataset_router)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 @app.exception_handler(HTTPException)
