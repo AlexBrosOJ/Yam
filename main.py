@@ -46,7 +46,7 @@ SERVER_TIMEZONE = pytz.timezone('Europe/Moscow')
 CLEANUP_INTERVAL_HOURS = int(os.getenv("RECORD_RETENTION_HOURS", "120"))
 MODEL_VARIANT = "baseline"
 MODEL_FILE = "cough_detection_final_optimized.keras"
-THRESHOLD = float(os.getenv("COUGH_THRESHOLD", "0.70"))
+THRESHOLD = float(os.getenv("COUGH_THRESHOLD", "0.76"))
 ENABLE_LEGACY_ENHANCEMENT = True
 MIN_RMS = float(os.getenv("MIN_RMS", "0"))
 MIN_PEAK = float(os.getenv("MIN_PEAK", "0"))
@@ -295,7 +295,7 @@ def fast_enhanced_check(waveform, sr, original_prob):
     low_to_mid = low_freq / (mid_freq + 1e-6)
     
     if low_to_mid < 0.18:  # Слишком мало низких (ложное)
-        modified_prob *= 0.82  # -18%
+        modified_prob *= 0.80  # -20%
     elif low_to_mid > 0.27:  # Много низких (кашель)
         modified_prob *= 1.25  # +25%
     
@@ -311,19 +311,19 @@ def fast_enhanced_check(waveform, sr, original_prob):
         
         # Умеренные штрафы
         if peak_to_rms_ratio < 7.1:  # Низкая пиковость (ложное)
-            modified_prob *= 0.86  # -14%
+            modified_prob *= 0.84  # -16%
         elif peak_to_rms_ratio > 7.3:  # Высокая пиковость (кашель)
             modified_prob *= 1.25  # +25%
     else:
         # Нет пиков - легкий штраф
-        modified_prob *= 0.79  # -21%
+        modified_prob *= 0.76  # -24%
     
     # 3. Проверка спектральной плоскости
     spectral_flatness = np.mean(librosa.feature.spectral_flatness(y=waveform))
     
     # Умеренные штрафы
     if spectral_flatness < 0.04:  # Слишком тонально (ложное)
-        modified_prob *= 0.86  # -14%
+        modified_prob *= 0.84  # -16%
     elif spectral_flatness > 0.05:  # Более шумно (кашель)
         modified_prob *= 1.152  # +15.2%
     
@@ -333,7 +333,7 @@ def fast_enhanced_check(waveform, sr, original_prob):
     
     # Умеренные штрафы
     if zcr_peaks < 35:  # Мало изменений (ложное)
-        modified_prob *= 0.94  # -6%
+        modified_prob *= 0.92  # -8%
     elif zcr_peaks > 45:  # Много изменений (кашель)
         modified_prob *= 1.1  # +10%
     
